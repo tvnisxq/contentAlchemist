@@ -1,3 +1,6 @@
 flask
 gunicorn
 yt-dlp
+groq
+python-dotenv
+opencv-python-headless
