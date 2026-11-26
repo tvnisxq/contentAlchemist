@@ -6,12 +6,12 @@ import logging
 
 from flask import Flask, jsonify, request
 
-from media_worker.media.downloader import download_video
-from media_worker.media.audio import extract_audio
-from media_worker.media.transcriber import transcribe_audio
-from media_worker.media.frames import extract_frames
-from media_worker.media.analyzer import analyze_frames
-from media_worker.media.brief_builder import (
+from media.downloader import download_video
+from media.audio import extract_audio
+from media.transcriber import transcribe_audio
+from media.frames import extract_frames
+from media.analyzer import analyze_frames
+from media.brief_builder import (
     build_master_brief,
     serialize_brief
 )
