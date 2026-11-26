@@ -1,6 +1,6 @@
 flask
 gunicorn
-yt-dlp
+yt-dlp[default]
 groq
 python-dotenv
 opencv-python-headless
