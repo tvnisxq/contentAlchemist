@@ -99,7 +99,12 @@ def download_video(url: str, output_dir: str) -> str:
     try:
         # Step 4: Initialize yt-dlp and download the video.
         with yt_dlp.YoutubeDL(options) as downloader:
+            import shutil
+            import logging
 
+            logging.info("Deno path: %s", shutil.which("deno"))
+            logging.info("yt-dlp version: %s", __import__("yt_dlp").version.__version__)
+ 
             info = downloader.extract_info(
                 url,
                 download=True
