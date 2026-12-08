@@ -94,6 +94,9 @@ def download_video(url: str, output_dir: str) -> str:
 
         # Restrict filenames to portable characters.
         "restrictfilenames": True,
+        
+        # prints the player-client requests, warnings and extraction details. 
+        "verbose": True 
     }
 
     try:
