@@ -23,6 +23,35 @@ load_dotenv(PROJECT_ROOT / ".env.local")
 
 app = Flask(__name__)
 
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+@app.route("/debug/youtube-status", methods=["GET"])
+def youtube_status():
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    request = Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
+
+    try:
+        with urlopen(request, timeout=20) as response:
+            return {
+                "youtube_http_status": response.status
+            }, 200
+
+    except HTTPError as exc:
+        return {
+            "youtube_http_status": exc.code
+        }, 200
+
+    except (URLError, TimeoutError) as exc:
+        return {
+            "error": str(exc)
+        }, 500
+
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
