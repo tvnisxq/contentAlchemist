@@ -191,7 +191,7 @@ TEXT_TASKS = [
 ]
 
 
-def orchestrate(str, video_url: str, style_dna: str):
+def orchestrate(video_url: str, style_dna: str):
 
     # Extract the YouTube video ID from the supplied URL.
     video_id = extract_video_id(video_url)
