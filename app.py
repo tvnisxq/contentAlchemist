@@ -1,22 +1,18 @@
 """
 Content Alchemist - Vercel-ready backend.
 
-What changed vs. the old version:
-  * No yt-dlp / FFmpeg / OpenCV: Gemini reads the public YouTube URL directly
-    (audio + visuals), so nothing is downloaded and YouTube's cloud-IP blocking
-    no longer matters.
-  * Stateless: nothing is written to disk (Vercel's filesystem is read-only
-    apart from /tmp).
-  * The three writer agents run in parallel, so the whole request finishes
-    well inside Vercel's function time limit.
-  * Uses the current `google-genai` SDK. The model is configurable through the
-    GEMINI_MODEL environment variable, so a model retirement is a settings
-    change, not a code change.
-  * The /analyze request and response shape is unchanged, so the existing UI
-    keeps working.
-  * Removed the /debug and /debug_yt routes and the unrelated PDF/RAG demo
-    code that used to run at import time.
+Architecture:
+- Vercel handles API requests and orchestration.
+- Render media worker downloads YouTube videos using yt-dlp.
+- FFmpeg extracts audio.
+- Groq Whisper transcribes audio.
+- OpenCV extracts representative video frames.
+- Groq Vision analyzes selected frames.
+- The resulting master brief is passed to three parallel
+  Groq-powered text generation agents.
+- Temporary media files are deleted after processing.
 """
+
 import json
 import os
 import re
@@ -25,10 +21,8 @@ import urllib.parse
 import urllib.request
 from providers.factory import get_provider
 from concurrent.futures import ThreadPoolExecutor
-
 from flask import Flask, jsonify, request, send_from_directory
-from google import genai
-from google.genai import types
+
 
 try:  # local development convenience only
     from dotenv import load_dotenv
@@ -40,10 +34,6 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(BASE_DIR, "public")
 
-# Check Google's current model list and change this in the Vercel dashboard
-# (Settings -> Environment Variables) if a model is retired.
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-FALLBACK_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 app = Flask(__name__)
 
@@ -119,51 +109,40 @@ def clean_text_output(text: str) -> str:
     return text.strip()
 
 
-def generate(client, contents, json_mode=False, retries=4):
-    """generate_content with short backoff on rate-limit / overload errors."""
-    config = (
-        types.GenerateContentConfig(response_mime_type="application/json")
-        if json_mode
-        else None
-    )
-    for attempt in range(retries):
-        try:
-            response = client.models.generate_content(
-                model=MODEL, contents=contents, config=config
-            )
-            return response.text or ""
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            if code in (429, 503) and attempt < retries - 1:
-                time.sleep(min(5 * (2 ** attempt), 20))  # 5s, 10s, 20s
-                continue
-            raise
-
-
 # --------------------------------------------------------------------------
 # Pipeline
 # --------------------------------------------------------------------------
-def build_brief(client, watch_url: str):
-    prompt = """
-    Analyze this video.
-    Task: Create a JSON 'Master Content Brief'.
-    Format:
-    {
-        "title": "the video's title",
-        "summary": "...",
-        "visual_description": "Describe the visual style/aesthetic of the video in 1 sentence.",
-        "hooks": ["hook1", "hook2", "hook3"]
-    }
-    Return ONLY JSON. Do not include markdown formatting.
-    """
-    contents = types.Content(
-        parts=[
-            types.Part(file_data=types.FileData(file_uri=watch_url)),
-            types.Part(text=prompt),
-        ]
-    )
-    return clean_and_parse_json(generate(client, contents, json_mode=True))
+def build_brief(watch_url: str):
+    worker_url = os.environ.get("MEDIA_WORKER_URL")
 
+    if not worker_url:
+        raise RuntimeError("MEDIA_WORKER_URL is not configured")
+
+    endpoint = f"{worker_url.rstrip('/')}/process"
+
+    payload = json.dumps({
+        "video_url": watch_url
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=240) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+    except Exception as exc:
+        app.logger.exception("Media worker request failed")
+        raise RuntimeError(f"Media worker request failed: {exc}") from exc
+
+    if result.get("status") != "success" or "brief" not in result:
+        raise RuntimeError("Media worker returned an invalid response")
+
+    return result["brief"]
 
 def run_text_worker(provider, agent_name, task, brief_str, style_dna):
     prompt = f"""
@@ -212,7 +191,7 @@ TEXT_TASKS = [
 ]
 
 
-def orchestrate(api_key: str, video_url: str, style_dna: str):
+def orchestrate(str, video_url: str, style_dna: str):
 
     # Extract the YouTube video ID from the supplied URL.
     video_id = extract_video_id(video_url)
@@ -224,19 +203,17 @@ def orchestrate(api_key: str, video_url: str, style_dna: str):
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
 
     # ---------------------------------------------------------
-    # GEMINI: Still responsible for video analysis for now.
+    # RENDER MEDIA WORKER: Handles video ingestion and analysis
     # ---------------------------------------------------------
 
-    client = genai.Client(api_key=api_key)
-
     # logging here
-    app.logger.info("Starting Gemini video analysis")
+    app.logger.info("Starting Render media worker analysis")
 
     # Generate the master brief from the YouTube video.
-    brief = build_brief(client, watch_url)
+    brief = build_brief(watch_url)
 
     # logging here
-    app.logger.info("Gemini video analysis completed")
+    app.logger.info("Render media worker analysis completed")
 
 
     # Fetch the video title, falling back to the title from the brief.
@@ -262,7 +239,7 @@ def orchestrate(api_key: str, video_url: str, style_dna: str):
     with ThreadPoolExecutor(max_workers=3) as pool:
 
         futures = [
-            # Pass the Groq provider instead of the Gemini client.
+            # Pass the configured Groq provider to the writer agent.
             pool.submit(
                 run_text_worker,
                 provider,
@@ -318,36 +295,35 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "model": MODEL})
-
+    return jsonify({
+        "status": "ok",
+        "provider": os.getenv("LLM_PROVIDER", "groq"),
+        "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    })
 
 @app.route("/analyze", methods=["POST"])
 def analyze_video():
     data = request.get_json(silent=True) or {}
+
     video_url = (data.get("url") or "").strip()
     style_dna = data.get("style_dna") or "Neutral and professional"
-    api_key = data.get("api_key") or FALLBACK_API_KEY
-    # `cookie` is accepted for backwards compatibility with the old UI but is
-    # no longer needed or used.
 
     if not video_url:
         return jsonify({"error": "No URL provided"}), 400
-    if not api_key:
-        return jsonify({"error": "No API Key provided"}), 400
 
     try:
-        return jsonify(orchestrate(api_key, video_url, style_dna))
+        result = orchestrate(video_url, style_dna)
+        return jsonify(result), 200
+
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    except Exception as exc:
-        code = getattr(exc, "code", None)
-        message = str(exc)
-        if code in (400, 401, 403) and "API key" in message:
-            return jsonify({"error": "Gemini rejected the API key. Check it and try again."}), 401
-        if code == 429:
-            return jsonify({"error": "Gemini rate limit or quota reached. Wait a minute and retry."}), 429
-        print(f"API error: {message}")
-        return jsonify({"error": message}), 500
+
+    except Exception:
+        app.logger.exception("Video analysis failed")
+
+        return jsonify({
+            "error": "Video analysis failed. Please try again."
+        }), 500
 
 
 if __name__ == "__main__":
